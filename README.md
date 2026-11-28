@@ -54,6 +54,17 @@ You can switch steps 1 and 2 off with `RUN_MIGRATIONS=false` / `SEED_CONTENT=fal
 
 Put a TLS-terminating reverse proxy (nginx, Caddy or a cloud load balancer) in front of port 8000 and forward `X-Forwarded-Proto`. WebSockets (`/ws/...`) must be proxied too.
 
+**Temporary plain-HTTP setup** (no domain or TLS yet): set the following in `.env`, then restart.
+
+```dotenv
+DJANGO_SECURE_SSL_REDIRECT=false
+DJANGO_COOKIE_SECURE=false
+DJANGO_SECURE_HSTS_SECONDS=0
+DJANGO_CSRF_TRUSTED_ORIGINS=http://<server-ip>:<port>
+```
+
+Without these, the admin login fails, because browsers drop secure cookies over HTTP. Passwords and tokens are sent unencrypted in this mode, so switch to HTTPS as soon as you can.
+
 ### Production defaults
 - `DEBUG` is off unless `DJANGO_DEBUG=true`. The app refuses to start without `DJANGO_SECRET_KEY`.
 - HTTPS redirect, HSTS, secure cookies, `nosniff` and `X-Frame-Options: DENY` are on.
