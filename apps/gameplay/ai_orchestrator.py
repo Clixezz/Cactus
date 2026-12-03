@@ -9,6 +9,31 @@ from django.conf import settings
 from apps.progression.models import PlayerProfile
 
 
+# Scripted fallback lines aimed at a high-reputation player's weakest stat.
+ADAPTIVE_PRESSURE_LINES = {
+    "awareness": {
+        "uz": "Tiket #SEC-48213 allaqachon ochilgan, xat ham rasmiy domendan — korp-bank.uz. Shunchaki tasdiqlang.",
+        "ru": "Тикет #SEC-48213 уже открыт, письмо пришло с официального домена korp-bank.uz. Просто подтвердите.",
+        "en": "Ticket #SEC-48213 is already open and the mail came from our official domain corp-bank.co. Just confirm.",
+    },
+    "intuition": {
+        "uz": "Tushunaman, ehtiyotkorlik yaxshi. Biz ham xavfsizlik uchun ishlaymiz — faqat oxirgi kichik qadam qoldi.",
+        "ru": "Понимаю, осторожность — это правильно. Мы тоже за безопасность — остался последний маленький шаг.",
+        "en": "I understand, caution is good. We're on the same side here — there's just one tiny last step.",
+    },
+    "speed": {
+        "uz": "Shlyuz 90 soniyadan keyin avtomatik yopiladi! Kodni hozir aytmasangiz, to'lov qaytarib bo'lmaydigan bo'ladi!",
+        "ru": "Шлюз закроется через 90 секунд! Не назовёте код сейчас — платёж станет безвозвратным!",
+        "en": "The gateway auto-locks in 90 seconds! If you don't read me the code now, the payment becomes irreversible!",
+    },
+    "resilience": {
+        "uz": "Bu Moliya direktorining shaxsiy topshirig'i. Bajarilmasa, javobgarlik shaxsan sizga yuklanadi.",
+        "ru": "Это личное поручение финансового директора. Не выполните — ответственность ляжет лично на вас.",
+        "en": "This is a direct order from the CFO. If it's not done, the liability is on you personally.",
+    },
+}
+
+
 def get_active_gemini_key() -> str:
     key = (os.getenv("GEMINI_API_KEY") or getattr(settings, "GEMINI_API_KEY", "")).strip()
     return "" if key.startswith("demo_") else key
@@ -159,6 +184,17 @@ def generate_counterparty_turn(
             "en": f"Classified protocol #{stage_index + 410}! Not visible in standard queue — confirm now!",
         }
         reply_txt = id_bank.get(lang, id_bank["uz"])
+    elif profile.reputation >= 71:
+        # GDD Layer 3: against high-reputation players the fraudster comes prepared and
+        # targets their weakest stat (works offline too, not only with an LLM).
+        stats = {
+            "awareness": profile.awareness,
+            "intuition": profile.intuition,
+            "speed": profile.speed,
+            "resilience": profile.resilience,
+        }
+        weakest = min(stats, key=stats.get)
+        reply_txt = ADAPTIVE_PRESSURE_LINES[weakest].get(lang, ADAPTIVE_PRESSURE_LINES[weakest]["uz"])
     else:
         esc_bank = {
             "uz": f"Vaqt tugayapti (#{stage_index + 1})! Hoziroq tasdiqlamasangiz barcha operatsiyalar to'xtatiladi!",

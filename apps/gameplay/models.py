@@ -29,6 +29,8 @@ class GameSession(models.Model):
     tools_used = models.JSONField(default=list, blank=True)  # list of tool codes
     early_predicted_tactic = models.CharField(max_length=48, blank=True)  # Intuition growth!
     resisted_pressure_count = models.PositiveSmallIntegerField(default=0)  # Resilience growth!
+    # GDD Layer 3: low-reputation fraudsters give up easily; once they do, the line is closed
+    counterparty_gave_up = models.BooleanField(default=False)
 
     # Perk usage flags within session
     used_sixth_sense = models.BooleanField(default=False)
@@ -62,7 +64,8 @@ class SessionTurn(models.Model):
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     session = models.ForeignKey(GameSession, on_delete=models.CASCADE, related_name="turns")
     turn_number = models.PositiveSmallIntegerField()
-    action_type = models.CharField(max_length=16, default="choice")  # choice | text | tool | hotspot
+    # choice | text | tool | system (opening message) | ended (line closed after the fraudster gave up)
+    action_type = models.CharField(max_length=16, default="choice")
     player_input = models.TextField()
     counterparty_reply = models.TextField()
     revealed_clue_id = models.CharField(max_length=32, blank=True)

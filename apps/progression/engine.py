@@ -6,6 +6,7 @@ Core GDD Progression Engine:
 - Layer 7: 11 Story Achievements & City Activity Feed triggers
 """
 from datetime import timedelta
+import math
 import secrets
 from django.db.models import Avg, Q
 from django.utils import timezone
@@ -107,11 +108,12 @@ def get_unlocked_perks(profile: PlayerProfile, lang: str = "uz") -> dict:
             )
         by_stat[stat_key] = stat_list
 
+    # Effective limit = base limit / multiplier.
     timer_multiplier = 1.0
     if profile.speed >= 50:
-        timer_multiplier = 0.70  # 70% speed = ~42% more time
+        timer_multiplier = 0.70  # GDD: all timers run at 70% speed
     elif profile.speed >= 10:
-        timer_multiplier = 0.85  # 15% slower countdown
+        timer_multiplier = round(1 / 1.15, 4)  # GDD: 15% slower — 60s becomes 69s
 
     return {
         "active_codes": active_codes,
@@ -171,6 +173,27 @@ def get_reputation_tier(score: int, hall_of_fame_unlocked: bool = False, lang: s
     }
 
 
+def _in_top_difficulty_decile(user_id, player_avg_elo: float) -> bool:
+    """GDD Hall of Fame: 'consistent top-10% performance on difficulty' — the player's average
+    scenario ELO must be within the top 10% of all players with completed games."""
+    from apps.gameplay.models import GameSession
+
+    averages = sorted(
+        (
+            row["avg_elo"]
+            for row in GameSession.objects.filter(status="completed")
+            .values("user_id")
+            .annotate(avg_elo=Avg("scenario_elo"))
+            if row["avg_elo"] is not None
+        ),
+        reverse=True,
+    )
+    if not averages:
+        return False
+    cutoff_index = max(0, math.ceil(len(averages) * 0.10) - 1)
+    return player_avg_elo >= averages[cutoff_index]
+
+
 def recalculate_reputation(profile: PlayerProfile, force: bool = False) -> int:
     """
     GDD Layer 3 Weighted Formula (updates once per 24h unless forced on milestone/calibration):
@@ -222,13 +245,18 @@ def recalculate_reputation(profile: PlayerProfile, force: bool = False) -> int:
     since_30d = now - timedelta(days=30)
     recent_qs = completed_qs.filter(completed_at__gte=since_30d)
     recent_count = recent_qs.count()
+    # GDD: "last 30 days vs lifetime — are you maintaining your performance or declining?
+    # Recent improvement adds more than historical achievement."
+    lifetime_acc = completed_qs.filter(verdict_correct=True).count() / total_completed
     if recent_count > 0:
-        recent_wins = recent_qs.filter(verdict_correct=True).count()
-        recent_acc = recent_wins / recent_count
-        trend_bonus = min(1.0, max(0.0, 0.7 * recent_acc + 0.3 * min(1.0, recent_count / 10.0)))
+        recent_acc = recent_qs.filter(verdict_correct=True).count() / recent_count
+        # 0.5 = holding steady; +20 points of accuracy vs lifetime = 1.0; -20 points = 0.0
+        trend = max(0.0, min(1.0, 0.5 + (recent_acc - lifetime_acc) * 2.5))
+        activity = min(1.0, recent_count / 10.0)
+        consistency = 0.45 * recent_acc + 0.35 * trend + 0.20 * activity
     else:
-        trend_bonus = 0.25
-    f_consistency = 20.0 * trend_bonus
+        consistency = 0.15 * lifetime_acc  # inactive for 30 days: performance is not maintained
+    f_consistency = 20.0 * max(0.0, min(1.0, consistency))
 
     # 4. Clue Detection Rate (10 pts max)
     if profile.total_clues_available > 0:
@@ -248,7 +276,11 @@ def recalculate_reputation(profile: PlayerProfile, force: bool = False) -> int:
     all_stats_35 = all(
         s > 35 for s in (profile.awareness, profile.intuition, profile.speed, profile.resilience)
     )
-    if final_score >= 100 and (not all_stats_35 or float(profile.accuracy_pct) <= 88.0):
+    if final_score >= 100 and (
+        not all_stats_35
+        or float(profile.accuracy_pct) <= 88.0
+        or not _in_top_difficulty_decile(profile.user_id, avg_elo)
+    ):
         final_score = 99
 
     profile.reputation = final_score
@@ -366,12 +398,13 @@ def evaluate_and_award_achievements(
     if profile.urgency_wins_count >= 20:
         _unlock("pressure_cooker", {"urgency_wins": profile.urgency_wins_count})
 
-    # 7. Trollmaster: 20+ messages in a fraudster scenario
+    # 7. Trollmaster: the fraudster sent 20+ messages (turns_count = fraudster messages only)
     if session and not session.template.is_real_character and turns_count >= 20:
         _unlock(
             "trollmaster",
             {
                 "turns_count": turns_count,
+                "pressure_tactics_used": session.turns.filter(pressure_spike=True).count(),
                 "fraudster_name": session.template.counterparty_name,
                 "session_id": str(session.id),
             },

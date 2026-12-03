@@ -414,3 +414,210 @@ class ProductionSeedTests(TestCase):
         self.assertTrue(admin.is_superuser and admin.is_staff)
         self.assertTrue(admin.check_password("s3cret-Pass-123"))
         self.assertFalse(User.objects.filter(username="admin").exists())
+
+
+class GddGameRulesTests(TestCase):
+    """Deep-dive audit fixes: content gates, Iron Mind, adaptive picker + fraudster behaviour,
+    consistency factor, streak rule, Trollmaster counting, Hall of Fame difficulty decile."""
+
+    @classmethod
+    def setUpTestData(cls):
+        call_command("seed_cactus", demo=True)
+
+    def _guest(self, reputation=None):
+        from django.utils import timezone
+        from apps.accounts.models import User
+        from apps.progression.engine import get_or_create_profile
+
+        client = APIClient()
+        res = client.post("/api/v1/auth/guest/", {"language": "en"}, format="json")
+        client.credentials(HTTP_AUTHORIZATION=f"Bearer {res.data['tokens']['access']}")
+        user = User.objects.get(username=res.data["user"]["username"])
+        profile = get_or_create_profile(user)
+        if reputation is not None:
+            type(profile).objects.filter(pk=profile.pk).update(
+                reputation=reputation, total_games=10, placement_games_played=5,
+                reputation_updated_at=timezone.now(),
+            )
+            profile.refresh_from_db()
+        return client, user, profile
+
+    # 1. Content gates
+    def test_expert_scenarios_need_reputation_50(self):
+        from apps.scenarios.models import ScenarioTemplate
+
+        expert = ScenarioTemplate.objects.get(slug="u5-legit-escrow-audit")
+        self.assertEqual(expert.required_reputation, 50)
+        expert.min_reputation_required = 0  # even a data mistake cannot bypass the GDD gate
+        self.assertEqual(expert.required_reputation, 50)
+
+        client, _, _ = self._guest(reputation=30)
+        res = client.post("/api/v1/game/start/", {"template_id": str(expert.id)}, format="json")
+        self.assertEqual(res.status_code, 403)
+        card = next(s for s in client.get("/api/v1/scenarios/").data["scenarios"] if s["slug"] == expert.slug)
+        self.assertTrue(card["locked_by_reputation"])
+
+        client50, _, _ = self._guest(reputation=55)
+        res = client50.post("/api/v1/game/start/", {"template_id": str(expert.id)}, format="json")
+        self.assertEqual(res.status_code, 201)
+
+    # 2. Iron Mind
+    def test_iron_mind_reduces_pressure_drain_by_40_percent(self):
+        from apps.gameplay.views import pressure_drain_per_spike
+        from apps.progression.engine import get_unlocked_perks
+
+        _, _, profile = self._guest()
+        self.assertEqual(pressure_drain_per_spike(get_unlocked_perks(profile)), 8.0)
+        profile.resilience = 50
+        self.assertEqual(pressure_drain_per_spike(get_unlocked_perks(profile)), 4.8)
+
+    def test_pressure_timeout_blocks_speed_and_resilience(self):
+        from datetime import timedelta
+        from apps.gameplay.models import GameSession
+        from apps.scenarios.models import ScenarioTemplate
+
+        client, _, _ = self._guest()
+        tpl = ScenarioTemplate.objects.filter(
+            is_active=True, channel="transaction", is_real_character=False, time_limit_seconds__gt=0,
+            min_reputation_required=0,
+        ).exclude(difficulty__in=("expert", "boss")).first()
+        if not tpl:
+            self.skipTest("no timed wire scenario in seed")
+        state = client.post("/api/v1/game/start/", {"template_id": str(tpl.id)}, format="json").data["session"]
+        self.assertTrue(state["pressure_timer_enabled"])
+        self.assertGreater(state["pressure_drain_seconds_total"], 0)  # opening line is a pressure spike
+        sid = state["session_id"]
+        GameSession.objects.filter(id=sid).update(
+            started_at=GameSession.objects.get(id=sid).started_at - timedelta(seconds=tpl.time_limit_seconds + 60)
+        )
+        res = client.post(
+            f"/api/v1/game/{sid}/verdict/",
+            {"verdict": "fraudster", "tactic_code": tpl.primary_tactic_code},
+            format="json",
+        )
+        self.assertTrue(res.data["pressure_timed_out"])
+        stats = {c["stat"] for c in res.data["stat_contributions"]}
+        self.assertFalse({"speed", "resilience"} & stats)
+
+    # 3. Adaptive picker + fraudster behaviour
+    def test_city_legend_gets_only_high_difficulty_cases(self):
+        from apps.gameplay.views import reputation_difficulty_band
+
+        self.assertEqual(reputation_difficulty_band(10), ("easy", "medium"))
+        self.assertEqual(reputation_difficulty_band(80), ("hard", "expert", "boss"))
+        client, _, _ = self._guest(reputation=80)
+        for _ in range(3):
+            diff = client.post("/api/v1/game/start/", {}, format="json").data["session"]["difficulty"]
+            self.assertIn(diff, ("hard", "expert", "boss"))
+
+    def test_low_reputation_fraudster_gives_up_and_line_closes(self):
+        from unittest import mock
+        from django.test import override_settings
+        from apps.scenarios.models import ScenarioTemplate
+
+        client, _, _ = self._guest(reputation=15)
+        tpl = ScenarioTemplate.objects.filter(
+            is_active=True, is_real_character=False, min_reputation_required=0
+        ).exclude(difficulty__in=("expert", "boss")).first()
+        sid = client.post("/api/v1/game/start/", {"template_id": str(tpl.id)}, format="json").data["session"][
+            "session_id"
+        ]
+        gave_up = False
+        with mock.patch("apps.gameplay.ai_orchestrator.get_active_gemini_key", return_value=""), override_settings(
+            OPENROUTER_API_KEY=""
+        ):
+            for _ in range(14):
+                res = client.post(
+                    f"/api/v1/game/{sid}/action/",
+                    {"action_type": "text", "input_text": "No. I will verify this with the official helpdesk."},
+                    format="json",
+                )
+                if res.data["extra"].get("counterparty_gave_up"):
+                    gave_up = True
+                    break
+            self.assertTrue(gave_up)
+            closed = client.post(
+                f"/api/v1/game/{sid}/action/", {"action_type": "text", "input_text": "Hello?"}, format="json"
+            )
+        self.assertEqual(closed.data["session"]["turns"][-1]["action_type"], "ended")
+
+    # 4. Consistency: last 30 days vs lifetime
+    def test_consistency_rewards_recent_improvement_over_decline(self):
+        from datetime import timedelta
+        from django.utils import timezone
+        from apps.gameplay.models import GameSession
+        from apps.progression.engine import recalculate_reputation
+        from apps.scenarios.models import ScenarioTemplate
+
+        tpl = ScenarioTemplate.objects.filter(is_active=True).first()
+        now = timezone.now()
+
+        def player(old_correct, recent_correct):
+            _, user, profile = self._guest()
+            for i, ok in enumerate(old_correct):
+                GameSession.objects.create(user=user, template=tpl, status="completed", verdict_correct=ok,
+                                           completed_at=now - timedelta(days=60 + i))
+            for i, ok in enumerate(recent_correct):
+                GameSession.objects.create(user=user, template=tpl, status="completed", verdict_correct=ok,
+                                           completed_at=now - timedelta(days=1 + i))
+            total = len(old_correct) + len(recent_correct)
+            profile.total_games = total
+            profile.correct_verdicts = sum(old_correct) + sum(recent_correct)
+            profile.accuracy_pct = round(profile.correct_verdicts / total * 100, 2)
+            profile.save()
+            recalculate_reputation(profile, force=True)
+            return profile.reputation_factors["consistency_20"]
+
+        improving = player([False] * 6, [True] * 6)
+        declining = player([True] * 6, [False] * 6)
+        self.assertGreater(improving, declining)
+
+    # 5. Streak
+    def test_wrong_verdict_still_extends_streak_and_stale_streak_shows_zero(self):
+        from datetime import timedelta
+        from django.utils import timezone
+        from apps.accounts.serializers import live_streak
+        from apps.scenarios.models import ScenarioTemplate
+
+        client, _, profile = self._guest()
+        tpl = ScenarioTemplate.objects.filter(is_active=True, is_real_character=False, min_reputation_required=0).first()
+        sid = client.post("/api/v1/game/start/", {"template_id": str(tpl.id)}, format="json").data["session"][
+            "session_id"
+        ]
+        res = client.post(f"/api/v1/game/{sid}/verdict/", {"verdict": "real_employee"}, format="json")
+        self.assertFalse(res.data["verdict_correct"])
+        self.assertTrue(res.data["streak_extended_today"])
+
+        profile.refresh_from_db()
+        profile.last_played_date = timezone.localdate() - timedelta(days=3)
+        profile.current_streak = 6
+        self.assertEqual(live_streak(profile), 0)
+
+    # 6. Trollmaster
+    def test_trollmaster_counts_only_fraudster_messages(self):
+        from apps.gameplay.models import GameSession, SessionTurn
+        from apps.gameplay.views import count_fraudster_messages
+        from apps.scenarios.models import ScenarioTemplate
+
+        _, user, _ = self._guest()
+        session = GameSession.objects.create(user=user, template=ScenarioTemplate.objects.first())
+        kinds = ["system"] + ["text"] * 5 + ["tool"] * 4 + ["ended"] * 3
+        for n, kind in enumerate(kinds, start=1):
+            SessionTurn.objects.create(session=session, turn_number=n, action_type=kind,
+                                       player_input="x", counterparty_reply="y")
+        self.assertEqual(count_fraudster_messages(session), 6)
+
+    # 7. Hall of Fame difficulty decile
+    def test_hall_of_fame_requires_top_10_percent_difficulty(self):
+        from apps.gameplay.models import GameSession
+        from apps.progression.engine import _in_top_difficulty_decile
+        from apps.scenarios.models import ScenarioTemplate
+
+        tpl = ScenarioTemplate.objects.first()
+        users = []
+        for elo in range(800, 1800, 100):  # 10 players
+            _, user, _ = self._guest()
+            GameSession.objects.create(user=user, template=tpl, status="completed", scenario_elo=elo)
+            users.append(user)
+        self.assertTrue(_in_top_difficulty_decile(users[-1].id, 1700))
+        self.assertFalse(_in_top_difficulty_decile(users[0].id, 1500))

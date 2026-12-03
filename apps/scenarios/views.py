@@ -3,6 +3,7 @@ from rest_framework import permissions
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
+from apps.accounts.serializers import live_streak
 from apps.gameplay.models import GameSession
 from apps.progression.engine import get_or_create_profile
 from .models import DailyChallenge, DailyCompletion, ScenarioTemplate
@@ -18,7 +19,7 @@ def serialize_scenario_card(
     loc = template.translations.get(lang) or template.translations.get("en", {})
     en_loc = template.translations.get("en", {})
     eff_rep = 100 if hof else user_rep
-    locked = eff_rep < template.min_reputation_required
+    locked = eff_rep < template.required_reputation
     # No silent default to Unit 1: scenarios outside the curriculum (e.g. seasonal bosses)
     # report unit_number = null so clients never place them on the learning path.
     unit_num = loc.get("unit_number") or en_loc.get("unit_number")
@@ -33,7 +34,7 @@ def serialize_scenario_card(
         "step_order": int(step_ord),
         "completed": is_done,
         "scenario_elo": template.scenario_elo,
-        "min_reputation_required": template.min_reputation_required,
+        "min_reputation_required": template.required_reputation,
         "locked_by_reputation": locked,
         "is_boss_scenario": template.is_boss_scenario,
         "season_tag": template.season_tag,
@@ -123,9 +124,11 @@ class DailyChallengeView(APIView):
 
         daily = DailyChallenge.objects.filter(challenge_date=today).select_related("template").first()
         if not daily:
-            candidates = list(
-                ScenarioTemplate.objects.filter(is_active=True, min_reputation_required__lte=20)
-            )
+            candidates = [
+                t
+                for t in ScenarioTemplate.objects.filter(is_active=True, is_boss_scenario=False)
+                if t.required_reputation <= 20
+            ]
             if not candidates:
                 candidates = list(ScenarioTemplate.objects.filter(is_active=True))
             if candidates:
@@ -141,7 +144,7 @@ class DailyChallengeView(APIView):
                 "daily": {
                     "date": str(today),
                     "completed": completed,
-                    "streak_count": profile.current_streak,
+                    "streak_count": live_streak(profile),
                     "total_completions": daily.total_completions,
                     "scenario": serialize_scenario_card(
                         daily.template, profile.reputation, profile.hall_of_fame_unlocked, lang=lang

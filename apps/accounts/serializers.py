@@ -1,4 +1,5 @@
 from django.db.models import Avg
+from django.utils import timezone
 from rest_framework import serializers
 from apps.progression.engine import (
     compute_level_info,
@@ -9,6 +10,16 @@ from apps.progression.engine import (
 )
 from apps.progression.models import UserAchievement
 from .models import Department, Organization, User
+
+
+def live_streak(profile) -> int:
+    """The stored streak is only updated when a scenario is played; if the player skipped a whole
+    day since then, the streak is already broken."""
+    if not profile.last_played_date:
+        return 0
+    if (timezone.localdate() - profile.last_played_date).days > 1:
+        return 0
+    return profile.current_streak
 
 
 def serialize_full_user(user: User, lang_override: str | None = None) -> dict:
@@ -65,7 +76,7 @@ def serialize_full_user(user: User, lang_override: str | None = None) -> dict:
             "total_games": profile.total_games,
             "correct_verdicts": profile.correct_verdicts,
             "accuracy_pct": float(profile.accuracy_pct),
-            "current_streak": profile.current_streak,
+            "current_streak": live_streak(profile),
             "best_streak": profile.best_streak,
             "awareness": profile.awareness,
             "intuition": profile.intuition,

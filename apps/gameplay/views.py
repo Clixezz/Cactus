@@ -66,6 +66,77 @@ RESISTANCE_PATTERN = re.compile(
 )
 
 
+# Manipulation pressure: every fraudster pressure spike drains the pressure countdown.
+# Iron Mind (Resilience 50) makes every manipulation tactic 40% less effective.
+PRESSURE_DRAIN_SECONDS = 8.0
+
+
+def has_pressure_timer(template) -> bool:
+    """Phone, wire and boss cases run against a pressure countdown (same rule as the app)."""
+    return template.time_limit_seconds > 0 and (
+        template.channel in ("phone_call", "transaction") or template.is_boss_scenario
+    )
+
+
+def pressure_drain_per_spike(perks: dict) -> float:
+    return round(PRESSURE_DRAIN_SECONDS * (1 - perks["manipulation_reduction_pct"] / 100.0), 2)
+
+
+LOW_REP_GIVE_UP_AFTER_MESSAGES = 10
+LOW_REP_GIVE_UP_AFTER_RESISTANCE = 3
+
+FRAUDSTER_GIVE_UP_TEXT = {
+    "uz": "Mayli, bo'ldi... Siz bilan gaplashib bo'lmaydi. (qo'ng'iroq uzildi)",
+    "ru": "Ладно, всё... С вами бесполезно разговаривать. (собеседник отключился)",
+    "en": "Fine, forget it... You're impossible to talk to. (the caller hung up)",
+}
+LINE_CLOSED_TEXT = {
+    "uz": "(Aloqa uzilgan — suhbatdosh javob bermayapti. Hukmingizni chiqaring.)",
+    "ru": "(Связь прервана — собеседник не отвечает. Вынесите вердикт.)",
+    "en": "(The line is closed — nobody is answering. Submit your verdict.)",
+}
+
+
+def count_fraudster_messages(session) -> int:
+    """Messages the counterparty actually sent (opening + replies; not tool results or a closed line)."""
+    return session.turns.exclude(action_type__in=("tool", "ended")).count()
+
+
+def fraudster_gives_up(reputation: int, fraudster_messages: int, resisted: int) -> bool:
+    return (
+        reputation <= 40
+        and fraudster_messages >= LOW_REP_GIVE_UP_AFTER_MESSAGES
+        and resisted >= LOW_REP_GIVE_UP_AFTER_RESISTANCE
+    )
+
+
+def extend_daily_streak(profile, today) -> bool:
+    """Extends the daily streak on the first completed scenario of a calendar day."""
+    if profile.last_played_date == today:
+        return False
+    if profile.last_played_date == today - timedelta(days=1):
+        profile.current_streak += 1
+    else:
+        profile.current_streak = 1
+    profile.last_played_date = today
+    profile.had_mistake_today = False
+    profile.best_streak = max(profile.best_streak, profile.current_streak)
+    return True
+
+
+def reputation_difficulty_band(reputation: int) -> tuple[str, ...]:
+    """Difficulties served by the adaptive picker for each GDD reputation tier."""
+    if reputation <= 20:  # Newcomer: basic, unsophisticated attacks
+        return ("easy", "medium")
+    if reputation <= 40:  # Cautious Resident
+        return ("easy", "medium", "hard")
+    if reputation <= 70:  # District Detective: upgraded tactics
+        return ("medium", "hard", "expert")
+    if reputation <= 90:  # City Legend: only high-difficulty scenarios
+        return ("hard", "expert", "boss")
+    return ("expert", "boss")  # Untouchable: the most sophisticated cases
+
+
 def _is_resistance_reply(text: str) -> bool:
     return bool(RESISTANCE_PATTERN.search(text or ""))
 
@@ -134,6 +205,9 @@ def _serialize_session_state(session: GameSession, profile, lang: str = "uz") ->
         if session.is_replay_practice
         else round(template.time_limit_seconds / perks["timer_speed_multiplier"])
     )
+    pressure_timer_enabled = has_pressure_timer(template) and not session.is_replay_practice
+    drain_per_spike = pressure_drain_per_spike(perks)
+    pressure_spikes = sum(1 for t in turns_serialized if t["pressure_spike"])
 
     latest_audio_url = None
     if template.channel == "phone_call" and turns_serialized and session.status == "active":
@@ -181,6 +255,14 @@ def _serialize_session_state(session: GameSession, profile, lang: str = "uz") ->
         "current_choices": curr_stage.get("choices", []),
         "can_submit_verdict": len(turns_serialized) >= 2 or len(session.clues_spotted or []) >= 2,
         "effective_time_limit_seconds": effective_time_limit,
+        # Pressure countdown = effective limit - drain (each fraudster pressure spike costs
+        # PRESSURE_DRAIN_SECONDS, 40% less with Iron Mind).
+        "pressure_timer_enabled": pressure_timer_enabled,
+        "pressure_spikes": pressure_spikes,
+        "pressure_drain_per_spike": drain_per_spike if pressure_timer_enabled else 0,
+        "pressure_drain_seconds_total": (
+            round(pressure_spikes * drain_per_spike) if pressure_timer_enabled else 0
+        ),
         "tactic_options": tactic_choices,
         "early_predicted_tactic": session.early_predicted_tactic,
         # Active GDD Layer 2 Perk Signals!
@@ -254,22 +336,28 @@ class StartGameView(APIView):
             template = ScenarioTemplate.objects.filter(id=template_id, is_active=True).first()
         else:
             eff_rep = 100 if profile.hall_of_fame_unlocked else profile.reputation
-            qs = ScenarioTemplate.objects.filter(
-                is_active=True, min_reputation_required__lte=eff_rep
-            )
+            qs = ScenarioTemplate.objects.filter(is_active=True).select_related("season")
             if channel:
                 qs = qs.filter(channel=channel)
-            # Match closest to player ELO during/after placement (bosses only in their season)
             today_d = timezone.localdate()
-            candidates = [t for t in qs.select_related("season") if t.boss_available_on(today_d)]
+            # Only content this player may play: reputation gates + bosses in their season
+            candidates = [
+                t for t in qs if t.required_reputation <= eff_rep and t.boss_available_on(today_d)
+            ]
             if not candidates:
-                candidates = list(
-                    ScenarioTemplate.objects.filter(is_active=True, is_boss_scenario=False)
-                )
-            candidates.sort(key=lambda t: abs(t.scenario_elo - profile.elo))
+                candidates = [
+                    t
+                    for t in ScenarioTemplate.objects.filter(is_active=True, is_boss_scenario=False)
+                    if t.required_reputation <= eff_rep
+                ]
+            # GDD Layer 3: the adaptive algorithm calibrates difficulty by reputation tier
+            # (City Legends get only high-difficulty cases, Newcomers the basic ones).
+            preferred = reputation_difficulty_band(eff_rep)
+            pool = [t for t in candidates if t.difficulty in preferred] or candidates
+            pool.sort(key=lambda t: abs(t.scenario_elo - profile.elo))
             # Pick varied scenario among top matches based on games played
-            idx = profile.total_games % max(1, min(4, len(candidates)))
-            template = candidates[idx] if candidates else None
+            idx = profile.total_games % max(1, min(4, len(pool)))
+            template = pool[idx] if pool else None
 
         if not template:
             return Response({"detail": "No scenario found."}, status=status.HTTP_404_NOT_FOUND)
@@ -280,9 +368,9 @@ class StartGameView(APIView):
                 {"detail": "This seasonal boss is not available outside its season."},
                 status=status.HTTP_403_FORBIDDEN,
             )
-        if not is_replay and eff_rep < template.min_reputation_required:
+        if not is_replay and eff_rep < template.required_reputation:
             return Response(
-                {"detail": f"Reputation {template.min_reputation_required}+ required."},
+                {"detail": f"Reputation {template.required_reputation}+ required."},
                 status=status.HTTP_403_FORBIDDEN,
             )
 
@@ -441,18 +529,22 @@ class SessionActionView(APIView):
         if not player_text:
             return Response({"detail": "Empty input."}, status=status.HTTP_400_BAD_REQUEST)
 
-        history = [
-            {"role": "user" if idx % 2 else "assistant", "content": t.counterparty_reply}
-            for idx, t in enumerate(session.turns.all())
-        ]
-        ai_out = generate_counterparty_turn(
-            template=template,
-            profile=profile,
-            stage_index=session.stage_index,
-            player_input=player_text,
-            conversation_history=history,
-            lang=lang,
-        )
+        # The fraudster already gave up: the line is closed, nothing more comes back.
+        if session.counterparty_gave_up:
+            SessionTurn.objects.create(
+                session=session,
+                turn_number=session.turns.count() + 1,
+                action_type="ended",
+                player_input=player_text,
+                counterparty_reply=LINE_CLOSED_TEXT.get(lang, LINE_CLOSED_TEXT["en"]),
+                pressure_spike=False,
+            )
+            return Response(
+                {
+                    "session": _serialize_session_state(session, profile, lang=lang),
+                    "extra": {"counterparty_gave_up": True, "next_choices": []},
+                }
+            )
 
         # Resilience counter: only a verification/refusal reply to a turn where the
         # fraudster actually applied pressure counts as resisting manipulation.
@@ -460,6 +552,34 @@ class SessionActionView(APIView):
         under_pressure = bool(last_turn and last_turn.pressure_spike) and not template.is_real_character
         if under_pressure and _is_resistance_reply(player_text):
             session.resisted_pressure_count += 1
+
+        eff_rep = 100 if profile.hall_of_fame_unlocked else profile.reputation
+        if not template.is_real_character and fraudster_gives_up(
+            eff_rep, count_fraudster_messages(session), session.resisted_pressure_count
+        ):
+            # GDD Layer 3: against low-reputation players fraudsters are poorly prepared and
+            # give up easily (enforced here for every AI engine).
+            ai_out = {
+                "reply": FRAUDSTER_GIVE_UP_TEXT.get(lang, FRAUDSTER_GIVE_UP_TEXT["en"]),
+                "choices": [],
+                "pressure_spike": False,
+                "revealed_clue_id": "",
+            }
+            session.counterparty_gave_up = True
+            extra_payload["counterparty_gave_up"] = True
+        else:
+            history = [
+                {"role": "user" if idx % 2 else "assistant", "content": t.counterparty_reply}
+                for idx, t in enumerate(session.turns.all())
+            ]
+            ai_out = generate_counterparty_turn(
+                template=template,
+                profile=profile,
+                stage_index=session.stage_index,
+                player_input=player_text,
+                conversation_history=history,
+                lang=lang,
+            )
 
         revealed_cid = ai_out.get("revealed_clue_id", "")
         spotted = list(session.clues_spotted or [])
@@ -516,6 +636,18 @@ class SubmitVerdictView(APIView):
             duration_sec = max(1, duration_sec - 10)  # Eagle Eye freezes all timers for 10s
 
         template = session.template
+
+        # Pressure countdown outcome (phone / wire / boss cases). Every fraudster pressure spike
+        # drains the clock; Iron Mind softens the drain by 40%. Take-a-Breath pauses (2s each)
+        # do not count against the player.
+        perks_now = get_unlocked_perks(profile, lang=lang)
+        pressure_timed_out = False
+        if has_pressure_timer(template) and not session.is_replay_practice:
+            spikes = session.turns.filter(pressure_spike=True).count()
+            breath_pauses = spikes // 3 if "take_a_breath" in perks_now["active_codes"] else 0
+            limit = template.time_limit_seconds / perks_now["timer_speed_multiplier"]
+            limit -= spikes * pressure_drain_per_spike(perks_now)
+            pressure_timed_out = (duration_sec - 2 * breath_pauses) > limit
         loc = template.translations.get(lang) or template.translations.get("en", {})
         clues_defs = loc.get("clues", [])
         clues_map = {c["id"]: c for c in clues_defs}
@@ -544,6 +676,13 @@ class SubmitVerdictView(APIView):
 
         # Repeat runs of an already-solved task OR free Detective Replay do NOT award XP, Level, ELO, or Stats!
         if session.is_replay_practice or already_cleared:
+            # Practising still counts as playing today (no XP/ELO/stats though)
+            repeat_streak_extended = extend_daily_streak(profile, today)
+            if repeat_streak_extended:
+                profile.save(
+                    update_fields=["current_streak", "best_streak", "last_played_date", "had_mistake_today"]
+                )
+                evaluate_and_award_achievements(profile)
             session.status = GameSession.Status.COMPLETED
             session.verdict_given = verdict
             session.tactic_selected = tactic_selected
@@ -560,7 +699,7 @@ class SubmitVerdictView(APIView):
                     "verdict_correct": verdict_correct,
                     "is_replay_practice": True,
                     "is_repeat_practice": True,
-                    "streak_extended_today": False,
+                    "streak_extended_today": repeat_streak_extended,
                     "xp_earned": 0,
                     "elo_before": profile.elo,
                     "elo_after": profile.elo,
@@ -579,7 +718,10 @@ class SubmitVerdictView(APIView):
         fixed_xp_map = {"easy": 25, "medium": 30, "hard": 35, "expert": 40, "boss": 55}
         base_xp = fixed_xp_map.get(template.difficulty, 25) if verdict_correct else 5
         clue_xp = 0
-        faster_than_avg = verdict_correct and duration_sec < template.avg_completion_seconds
+        # A pressure timeout means the fraudster's clock won: no Speed / Resilience growth.
+        faster_than_avg = (
+            verdict_correct and not pressure_timed_out and duration_sec < template.avg_completion_seconds
+        )
         speed_xp = 0
         tactic_xp = 0
         daily_xp = 5 if (session.is_daily_challenge and verdict_correct) else 0
@@ -673,7 +815,7 @@ class SubmitVerdictView(APIView):
                 f"Точное решение за {duration_sec} сек. (быстрее нормы {template.avg_completion_seconds} сек.)",
                 f"{duration_sec} soniyada aniq yechildi (me'yor {template.avg_completion_seconds}s dan tez)",
             )
-        if verdict_correct and used_tools_cnt >= 1 and session.turns.count() <= 4:
+        if verdict_correct and not pressure_timed_out and used_tools_cnt >= 1 and session.turns.count() <= 4:
             _award_stat(
                 "speed",
                 2,
@@ -683,7 +825,7 @@ class SubmitVerdictView(APIView):
             )
 
         # RESILIENCE: Resisting manipulation / urgency / authority tactics and submitting right verdict!
-        if verdict_correct and session.resisted_pressure_count > 0:
+        if verdict_correct and not pressure_timed_out and session.resisted_pressure_count > 0:
             res_pts = min(7, session.resisted_pressure_count * 2 + (1 if template.uses_authority else 0))
             _award_stat(
                 "resilience",
@@ -718,18 +860,10 @@ class SubmitVerdictView(APIView):
         profile.total_clues_found += len(spotted_ids)
         profile.total_clues_available += len(clues_defs)
 
-        # Daily play streak (celebrate ONLY once per calendar day on first correct task!)
+        # Daily play streak: the first completed scenario of the day extends it (GDD: "completed
+        # at least one scenario each day" — a wrong verdict still counts as playing).
         today = timezone.localdate()
-        streak_extended_today = False
-        if verdict_correct and profile.last_played_date != today:
-            if profile.last_played_date == today - timedelta(days=1):
-                profile.current_streak += 1
-            else:
-                profile.current_streak = 1
-            profile.last_played_date = today
-            profile.had_mistake_today = False
-            streak_extended_today = True
-        profile.best_streak = max(profile.best_streak, profile.current_streak)
+        streak_extended_today = extend_daily_streak(profile, today)
 
         # Sherlock streak (100% clues found)
         found_all_clues = len(clues_defs) > 0 and len(spotted_ids) >= len(clues_defs)
@@ -833,7 +967,9 @@ class SubmitVerdictView(APIView):
             )
 
         # Evaluate all 11 GDD Achievements!
-        turns_count = session.turns.count()
+        # Trollmaster counts messages the fraudster actually sent (not tool results / closed line)
+        turns_count = count_fraudster_messages(session)
+        pressure_tactics_used = session.turns.filter(pressure_spike=True).count()
         unlocked_achievements = evaluate_and_award_achievements(
             profile,
             session=session,
@@ -862,6 +998,7 @@ class SubmitVerdictView(APIView):
                 "stat_contributions": stat_logs_payload,
                 "debrief_summary": loc.get("debrief", ""),
                 "show_missed_clue_locations": show_missed_locations,
+                "pressure_timed_out": pressure_timed_out,
                 "clues_all": [
                     {
                         "id": c["id"],
@@ -873,6 +1010,9 @@ class SubmitVerdictView(APIView):
                     for c in clues_defs
                 ],
                 "turns_count": turns_count,
+                "fraudster_messages": turns_count,
+                "pressure_tactics_used": pressure_tactics_used,
+                "counterparty_gave_up": session.counterparty_gave_up,
                 "newly_unlocked_achievements": unlocked_achievements,
                 "user": serialize_full_user(request.user, lang_override=lang),
             }
