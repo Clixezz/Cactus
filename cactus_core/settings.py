@@ -216,6 +216,8 @@ SESSION_COOKIE_HTTPONLY = True
 # Admin lives at a configurable path in production (e.g. DJANGO_ADMIN_URL=hr-portal-7f3a/)
 ADMIN_URL = os.getenv("DJANGO_ADMIN_URL", "admin/").strip().strip("/") + "/"
 API_DOCS_ENABLED = env_bool("API_DOCS_ENABLED", True)
+# Public contact shown on the privacy policy / account-deletion pages and in the store listing
+SUPPORT_EMAIL = os.getenv("SUPPORT_EMAIL", "aza4kf@gmail.com").strip()
 
 # ── Logging (stdout, picked up by Docker / the hosting platform) ──
 LOG_LEVEL = os.getenv("DJANGO_LOG_LEVEL", "INFO").upper()

@@ -621,3 +621,56 @@ class GddGameRulesTests(TestCase):
             users.append(user)
         self.assertTrue(_in_top_difficulty_decile(users[-1].id, 1700))
         self.assertFalse(_in_top_difficulty_decile(users[0].id, 1500))
+
+
+class PlayStoreComplianceTests(TestCase):
+    """Google Play: public privacy policy + in-app and web account deletion."""
+
+    def _registered(self):
+        client = APIClient()
+        res = client.post(
+            "/api/v1/auth/register/",
+            {"username": "delme", "email": "delme@example.com", "password": "Str0ng-pass!", "language": "en"},
+            format="json",
+        )
+        self.assertEqual(res.status_code, 201)
+        client.credentials(HTTP_AUTHORIZATION=f"Bearer {res.data['tokens']['access']}")
+        return client
+
+    def test_privacy_and_delete_pages_are_public(self):
+        anon = APIClient()
+        for lang in ("uz", "ru", "en"):
+            res = anon.get(f"/privacy/?lang={lang}")
+            self.assertEqual(res.status_code, 200)
+            self.assertContains(res, "aza4kf@gmail.com")
+            self.assertEqual(anon.get(f"/account/delete/?lang={lang}").status_code, 200)
+
+    def test_in_app_deletion_requires_password_and_removes_everything(self):
+        from apps.accounts.models import User
+        from apps.progression.models import PlayerProfile
+
+        client = self._registered()
+        self.assertEqual(client.delete("/api/v1/auth/me/", {"password": "wrong"}, format="json").status_code, 400)
+        res = client.delete("/api/v1/auth/me/", {"password": "Str0ng-pass!"}, format="json")
+        self.assertEqual(res.status_code, 204)
+        self.assertFalse(User.objects.filter(username="delme").exists())
+        self.assertFalse(PlayerProfile.objects.filter(user__username="delme").exists())
+
+    def test_guest_can_delete_without_password(self):
+        client = APIClient()
+        res = client.post("/api/v1/auth/guest/", {"language": "uz"}, format="json")
+        client.credentials(HTTP_AUTHORIZATION=f"Bearer {res.data['tokens']['access']}")
+        self.assertEqual(client.delete("/api/v1/auth/me/").status_code, 204)
+
+    def test_web_deletion_form(self):
+        from django.test import Client
+        from apps.accounts.models import User
+
+        self._registered()
+        web = Client(enforce_csrf_checks=False)
+        bad = web.post("/account/delete/", {"identifier": "delme", "password": "nope"})
+        self.assertEqual(bad.status_code, 400)
+        ok = web.post("/account/delete/?lang=en", {"identifier": "delme@example.com", "password": "Str0ng-pass!"})
+        self.assertEqual(ok.status_code, 200)
+        self.assertContains(ok, "has been deleted")
+        self.assertFalse(User.objects.filter(username="delme").exists())

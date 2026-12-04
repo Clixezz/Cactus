@@ -189,6 +189,25 @@ class MeView(APIView):
         user.save()
         return Response({"user": serialize_full_user(user)})
 
+    def delete(self, request):
+        """Permanently deletes the account and all its game data (Google Play account-deletion
+        requirement). Registered accounts must confirm with their password."""
+        user: User = request.user
+        if user.is_staff or user.is_superuser:
+            return Response(
+                {"detail": "Staff accounts cannot be deleted from the app."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+        if not user.is_guest:
+            password = str(request.data.get("password", ""))
+            if not password or not user.check_password(password):
+                return Response(
+                    {"detail": "Parol noto'g'ri."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+        user.delete()
+        return Response(status=status.HTTP_204_NO_CONTENT)
+
 
 class TeamAnalyticsView(APIView):
     permission_classes = [permissions.IsAuthenticated]
