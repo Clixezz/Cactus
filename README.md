@@ -1,117 +1,134 @@
-# Cactus — Backend API
+# Cactus
 
-Django backend for **Cactus**, a gamified anti-fraud training game for corporate teams. Players investigate phishing emails, scam calls, fake wire transfers and forged documents. Their character stats, city reputation and achievements grow as they learn.
+Cactus is an anti-fraud detective game for corporate security training. Employees investigate realistic phishing emails, spoofed phone calls, altered wire transfers, and forged invoices, then decide whether they are dealing with a colleague or a scammer.
 
-The Android client (Flutter) talks to this API over REST and WebSockets.
-
-**Stack:** Python 3.13 · Django 5.2 · Django REST Framework · SimpleJWT · Channels + Daphne (ASGI, WebSockets) · PostgreSQL 16 · Redis 7 · django-unfold (HR admin) · drf-spectacular (OpenAPI)
+The client runs on Android and the web via Flutter. The backend runs on Django 5.2, Django REST Framework, and Django Channels (Daphne ASGI). All content and UI ship in Uzbek, Russian, and English.
 
 ## Features
 
-| Area | What it does |
-|---|---|
-| **Gameplay** (`apps/gameplay`) | Investigation sessions across 4 channels (email, phone call, bank wire, document). Clue spotting, verification tools, AI-driven counterparty (Gemini, with an OpenRouter or scripted fallback), and verdicts with tactic identification. |
-| **Progression** (`apps/progression`) | XP and levels, ELO, **4 character stats** (Awareness, Intuition, Speed, Resilience; 0–50) with perks and synergies, **City Reputation** (0–100, 5-factor formula, tiers and gates), **11 achievements** across 6 rarities, leaderboards (weekly, monthly, all-time, Hall of Fame), city feed and teammate notifications. |
-| **Scenarios** (`apps/scenarios`) | 20-step curriculum in uz / ru / en, a daily challenge, and **two-month seasons**, each with a Rep 80+ final boss. |
-| **Voice** (`apps/voice_sim`) | Live vishing call simulation with TTS audio (edge-tts, Gemini TTS optional). |
-| **Tournaments** (`apps/tournaments`) | Multiplayer arena lobbies over WebSockets with JWT auth. |
-| **Accounts** (`apps/accounts`) | Guest and registered users, organizations and departments (invite codes), team analytics. |
+- **Four investigation channels:** email/SMS inspection, phone vishing transcripts, wire transfer verification, and document forensics.
+- **Character skills (0 to 50):** Awareness, Intuition, Speed, and Resilience grow from player actions during cases. Reaching milestone levels grants active tools such as 10-second timer freeze, behavioral hints, instant verification, and reduced timer drain under pressure.
+- **City Reputation (0 to 100):** a weighted standing calculated every 24 hours from verdict accuracy (35%), scenario difficulty (25%), 30-day consistency (20%), clue thoroughness (10%), and group participation (10%). Higher reputation opens expert cases and seasonal boss scenarios.
+- **Achievements:** 11 milestones spanning Common to Mythic tiers, with PNG card export and organization-wide activity feeds.
+- **Group deduction table (Arena):** a 4-player Mafia-style audit round over WebSockets where participants compare alibis, question suspects, run a single terminal check, and vote to expose the insider threat.
+- **Live voice call drills & companion:** spoken vishing practice with neural speech synthesis (`edge-tts` and optional Gemini TTS) plus an in-app security assistant for checking suspicious messages or screenshots.
+- **Organization analytics:** department-level skill averages and readiness metrics via Django Unfold and the team analytics endpoint.
 
-## Quick start (local)
+## Repository Layout
 
-```bash
-python -m venv .venv
-# Windows: .venv\Scripts\activate    macOS/Linux: source .venv/bin/activate
-pip install -r requirements.txt
-
-cp .env.example .env          # then set DJANGO_DEBUG=true for local development
-python manage.py migrate
-python manage.py seed_cactus --demo   # content + demo orgs/players + dev admin (admin / CactusAdmin2026!)
-daphne -b 0.0.0.0 -p 8000 cactus_core.asgi:application
+```text
+cactus-app/
+├── backend/                # Django 5.2 + DRF + Channels API & HR admin portal
+│   ├── apps/
+│   │   ├── accounts/       # JWT auth, organizations, departments, account deletion
+│   │   ├── companion/      # Security assistant, message/image scam checks, energy tank
+│   │   ├── gameplay/       # Case sessions, verification tools, verdict scoring
+│   │   ├── progression/    # Skills, perks, synergies, reputation, leaderboards, trophies
+│   │   ├── scenarios/      # Progressive 3-language curriculum, daily case, seasonal boss
+│   │   ├── tournaments/    # WebSocket Mafia deduction lobbies
+│   │   └── voice_sim/      # Live phone call drills and neural TTS cache
+│   ├── cactus_core/        # Settings, ASGI/WSGI entrypoints, health & privacy routes
+│   ├── Dockerfile
+│   └── docker-compose.yml
+└── mobile/                 # Flutter client (Android & Web)
+    ├── lib/
+    │   ├── core/           # API client, Riverpod state, audio, localization, theme
+    │   └── features/       # Auth, calibration, home, investigation, arena, rankings, profile
+    ├── android/            # Android Gradle setup (minSdk 24, targetSdk 36)
+    └── store/              # Play Store listing copy and graphics
 ```
 
-- API: `http://127.0.0.1:8000/api/v1/`
-- Swagger UI: `http://127.0.0.1:8000/api/docs/`
-- HR admin: `http://127.0.0.1:8000/admin/`
+## Quickstart
 
-Without `DATABASE_URL` / `REDIS_URL`, the app uses SQLite and in-memory channels.
+### 1. Backend (local SQLite + in-memory channels)
 
-## Production (Docker)
+Requires Python 3.12+.
 
 ```bash
+cd backend
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+
 cp .env.example .env
-# Required: DJANGO_SECRET_KEY, DJANGO_ALLOWED_HOSTS, DJANGO_CSRF_TRUSTED_ORIGINS, POSTGRES_PASSWORD
-# Recommended: DJANGO_SUPERUSER_USERNAME / DJANGO_SUPERUSER_PASSWORD, DJANGO_ADMIN_URL
+# Edit .env and set DJANGO_DEBUG=true for local development
+
+python manage.py migrate
+python manage.py seed_cactus
+python manage.py runserver 127.0.0.1:8000
+```
+
+Without external LLM keys, the server uses its built-in scripted dialogue engine and Microsoft Edge neural voices. Set `GEMINI_API_KEY` or `OPENROUTER_API_KEY` in `backend/.env` to enable live dialogue generation.
+
+### 2. Mobile & Web Client
+
+Requires Flutter 3.27+ (Dart 3.6+).
+
+```bash
+cd mobile
+flutter pub get
+
+# Run in browser against local backend
+flutter run -d web-server --web-port 8765 --dart-define=API_BASE_URL=http://127.0.0.1:8000
+
+# Run on Android emulator (10.0.2.2 maps to host localhost)
+flutter run --dart-define=API_BASE_URL=http://10.0.2.2:8000
+
+# Build release Android App Bundle
+cp dart_defines.example.json dart_defines.json   # fill in API_BASE_URL and GOOGLE_SERVER_CLIENT_ID
+flutter build appbundle --release --dart-define-from-file=dart_defines.json
+```
+
+## Production Deployment (Docker)
+
+`backend/docker-compose.yml` starts PostgreSQL 16, Redis 7, and the Daphne ASGI server.
+
+```bash
+cd backend
+cp .env.example .env
+```
+
+Set at minimum these variables in `backend/.env`:
+
+- `DJANGO_DEBUG=false`
+- `DJANGO_SECRET_KEY` (generate with `python3 -c "import secrets; print(secrets.token_urlsafe(50))"`)
+- `DJANGO_ALLOWED_HOSTS=api.your-domain.com`
+- `DJANGO_CSRF_TRUSTED_ORIGINS=https://api.your-domain.com`
+- `POSTGRES_PASSWORD=<strong-password>`
+- `DJANGO_ADMIN_URL=<custom-admin-path>/`
+
+Then launch the stack behind a TLS-terminating reverse proxy (Nginx, Caddy, or a cloud load balancer):
+
+```bash
 docker compose up -d --build
 ```
 
-On every start the container:
-1. runs `migrate`;
-2. runs `seed_cactus` (idempotent game content plus a superuser from `DJANGO_SUPERUSER_*`; **never** demo data);
-3. starts Daphne on port 8000.
+ Health probes run at `GET /health/`. Public Google Play compliance pages are served at `/privacy/` and `/account/delete/`.
 
-You can switch steps 1 and 2 off with `RUN_MIGRATIONS=false` / `SEED_CONTENT=false`.
+## Testing & Verification
 
-Put a TLS-terminating reverse proxy (nginx, Caddy or a cloud load balancer) in front of port 8000 and forward `X-Forwarded-Proto`. WebSockets (`/ws/...`) must be proxied too.
-
-**Temporary plain-HTTP setup** (no domain or TLS yet): set the following in `.env`, then restart.
-
-```dotenv
-DJANGO_SECURE_SSL_REDIRECT=false
-DJANGO_COOKIE_SECURE=false
-DJANGO_SECURE_HSTS_SECONDS=0
-DJANGO_CSRF_TRUSTED_ORIGINS=http://<server-ip>:<port>
-```
-
-Without these, the admin login fails, because browsers drop secure cookies over HTTP. Passwords and tokens are sent unencrypted in this mode, so switch to HTTPS as soon as you can.
-
-### Production defaults
-- `DEBUG` is off unless `DJANGO_DEBUG=true`. The app refuses to start without `DJANGO_SECRET_KEY`.
-- HTTPS redirect, HSTS, secure cookies, `nosniff` and `X-Frame-Options: DENY` are on.
-- No wildcard `ALLOWED_HOSTS`. CORS is closed unless `DJANGO_CORS_ALLOWED_ORIGINS` is set (the Android app does not need it).
-- DRF throttling: `API_THROTTLE_ANON` / `API_THROTTLE_USER`.
-- WhiteNoise serves compressed, hashed static files. Media serves only the generated TTS cache.
-- JSON-only API responses. Logs go to stdout.
-- The container runs as a non-root user and has a `HEALTHCHECK` on `/health/` (checks the database).
-
-## Environment variables
-
-See [`.env.example`](.env.example) for the full list. The key ones:
-
-| Variable | Purpose |
-|---|---|
-| `DJANGO_SECRET_KEY` | **Required** in production |
-| `DJANGO_DEBUG` | `true` only for local development |
-| `DJANGO_ALLOWED_HOSTS` | Comma-separated hostnames |
-| `DJANGO_CSRF_TRUSTED_ORIGINS` | e.g. `https://api.example.com` (needed for the admin behind HTTPS) |
-| `DATABASE_URL` | `postgresql://user:pass@host:5432/db?sslmode=require` |
-| `REDIS_URL` | Channels layer and cache |
-| `DJANGO_ADMIN_URL` | Custom admin path |
-| `GEMINI_API_KEY` / `OPENROUTER_API_KEY` | Optional AI counterparty (scripted fallback without them) |
-
-## Tests
+Run the backend test suite and production deployment checks:
 
 ```bash
-python manage.py test
-python manage.py check --deploy   # with production env vars set
+cd backend
+.venv/bin/python manage.py test
+DJANGO_DEBUG=false DJANGO_SECRET_KEY=check-only DJANGO_ALLOWED_HOSTS=api.example.com \
+  .venv/bin/python manage.py check --deploy --fail-level ERROR
 ```
 
-CI (GitHub Actions) runs the migration check, the tests on PostgreSQL, `check --deploy` and a Docker build on every push and pull request.
+Run static analysis on the Flutter client:
 
-## Project layout
+```bash
+cd mobile
+flutter analyze --no-fatal-infos
+```
 
-```
-cactus_core/        settings, urls, ASGI entrypoint
-apps/accounts/      users, organizations, auth, team analytics
-apps/progression/   stats, reputation, achievements, leaderboards, notifications (+ tests)
-apps/scenarios/     curriculum, seasons, daily challenge, seed_cactus command
-apps/gameplay/      sessions, AI orchestrator, verdict scoring
-apps/voice_sim/     vishing call simulation + TTS
-apps/tournaments/   arena lobbies, WebSocket consumer
-docker/             container entrypoint
-templates/admin/    HR dashboard template
-```
+## Security Notes
+
+- Never commit `.env` files, SQLite databases, or Android signing keys (`key.properties`, `*.jks`, `*.keystore`).
+- When `DJANGO_DEBUG=false`, Django enforces `DJANGO_SECRET_KEY`, HSTS, secure cookies, `X-Frame-Options: DENY`, and JSON-only DRF rendering, and disables public OpenAPI schema routes unless `API_DOCS_ENABLED=true`.
+- WebSocket lobby connections require a valid JWT access token and verify room membership before accepting messages.
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+Released under the [MIT License](LICENSE).
